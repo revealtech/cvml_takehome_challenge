@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <complex>
+#include <filesystem>
+#include <ios>
 #include <iostream>
 
 #include "Eigen/Dense"
@@ -14,6 +18,30 @@ const Eigen::Vector3f ground_plane_point =
 
 const Eigen::Vector3f ground_plane_normal = Eigen::Vector3f(
     -0.009972016332064267, 0.001650051087892894, -0.9999489168060939);
+
+std::optional<Eigen::Vector3f>
+intersect_ray_with_plane(const Ray &ray, const Eigen::Vector3f &o,
+                         const Eigen::Vector3f &n) {
+  // r = o + td
+  // know o, know d, need t
+  // n * (p - o) = 0 for any p on plane
+  // t = n * (o - p) / (n * d)
+  float denominator = n.dot(ray.direction);
+  if (std::abs(denominator) < 1e-6) {
+    return std::nullopt;
+  }
+  float t = n.dot(o - ray.origin) / denominator;
+  if (t < 0) {
+    return std::nullopt;
+  }
+  return ray.origin + t * ray.direction;
+}
+
+float get_z_from_plane(float x, float y, const Eigen::Vector3f &o,
+                       const Eigen::Vector3f &n) {
+  // take n * (p - o) = 0 and solve for p_z
+  return o.z() - (n.x() * (x - o.x()) + n.y() * (y - o.y())) / n.z();
+}
 
 int main() {
 
@@ -76,6 +104,80 @@ int main() {
   // Eigen::Vector3f(50,50,100), 1.f, 0, 0, 255, ply_stream);
 
   // TODO: do your stuff here
+  MultiPolygon2D twod_union;
+  bool is_first_mask = true;
+  for (size_t i = 0; i < views.size(); i++) {
+    cv::Mat mask;
+    mask = loadMask(std::string(PROJECT_ROOT) + "/data/masks", views[i]);
+    cv::Mat kernel =
+        cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+    cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
+    cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
+
+    MultiPolygon2D pixel_boundary = extractBoundary(mask);
+    MultiPolygon2D projected_polygons;
+    for (const auto &poly : pixel_boundary) {
+      Polygon2D projected_polygon;
+      for (const auto &point : poly.outer()) {
+        Ray ray = views[i].pixelToRay(point.get<0>(), point.get<1>());
+        if (auto intersection = intersect_ray_with_plane(
+                ray, ground_plane_point, ground_plane_normal);
+            intersection) {
+          bg::append(projected_polygon.outer(),
+                     Point2D(intersection->x(), intersection->y()));
+        }
+      }
+
+      if (!projected_polygon.outer().empty()) {
+        auto first = projected_polygon.outer().front();
+        auto last = projected_polygon.outer().back();
+        if (first.get<0>() != last.get<0>() ||
+            first.get<1>() != last.get<1>()) {
+          bg::append(projected_polygon.outer(), first);
+        }
+      }
+      bg::correct(projected_polygon);
+      if (projected_polygon.outer().size() >= 4) {
+        projected_polygons.push_back(projected_polygon);
+      }
+    }
+    if (projected_polygons.empty())
+      continue;
+    if (is_first_mask) {
+      twod_union = projected_polygons;
+      is_first_mask = false;
+    } else {
+      MultiPolygon2D current_union;
+      bg::union_(twod_union, projected_polygons, current_union);
+      twod_union = current_union;
+    }
+  }
+  std::filesystem::create_directories(std::string(PROJECT_ROOT) + "/output");
+  std::string ply_path = std::string(PROJECT_ROOT) + "/output/union_mask.ply";
+  PointPlyStream ply_stream(ply_path);
+  ply_stream.WriteHeader({"float x", "float y", "float z", "uchar red",
+                          "uchar green", "uchar blue"});
+  float point_spacing = 0.5f;
+
+  for (const auto &polygon : twod_union) {
+    const auto &ring = polygon.outer();
+    if (ring.empty())
+      continue;
+    for (size_t i = 0; i < ring.size() - 1; i++) {
+      float x1 = ring[i].get<0>();
+      float y1 = ring[i].get<1>();
+      float z1 =
+          get_z_from_plane(x1, y1, ground_plane_point, ground_plane_normal);
+      Eigen::Vector3f p1(x1, y1, z1);
+      float x2 = ring[i + 1].get<0>();
+      float y2 = ring[i + 1].get<1>();
+      float z2 =
+          get_z_from_plane(x2, y2, ground_plane_point, ground_plane_normal);
+      Eigen::Vector3f p2(x2, y2, z2);
+      generate3DLineSegment(p1, p2, point_spacing, 0, 255, 0, ply_stream);
+    }
+  }
+  std::cout << "exported to: " << ply_path << std::endl;
 
   return 0;
 }
